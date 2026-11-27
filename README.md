@@ -1,8 +1,8 @@
-# Circle Bambu Monitor
+# Circle Anycubic Monitor
 
-![Circle Bambu Monitor printing render](docs/images/hero-render.jpg)
+![Circle Anycubic Monitor printing render](docs/images/hero-render.jpg)
 
-Circle Bambu Monitor is a small ESP32-C3 companion display for Bambu Lab printers exposed through Home Assistant entities. It uses a round GC9A01 TFT display, connects to Home Assistant over REST and WebSocket, and shows printer state, progress, finish time, temperatures, layers, and filament information.
+Circle Anycubic Monitor is a small ESP32-C3 companion display for Anycubic printers exposed through Home Assistant entities. It uses a round GC9A01 TFT display, connects to Home Assistant over REST and WebSocket, and shows printer state, progress, finish time, temperatures, layers, and filament information.
 
 The device includes a local web configuration portal, WiFi scanning, Home Assistant entity search, timezone selection, OTA support, and a factory reset option.
 
@@ -10,7 +10,7 @@ The device includes a local web configuration portal, WiFi scanning, Home Assist
 
 Flash the latest release directly from Chrome or Edge:
 
-[Open Circle Bambu Monitor Web Installer](https://michalkmr7.github.io/circle-bambu-monitor/web-installer/)
+[Open Circle Anycubic Monitor Web Installer](https://geekicedev.github.io/circle-anycubic-monitor/web-installer/)
 
 ## Gallery
 
@@ -41,7 +41,7 @@ The default firmware pin mapping is:
 | SCL / SCLK | GPIO 4 |
 | SDA / MOSI | GPIO 6 |
 
-Adjust the pin definitions near the top of `circle_bambu_monitor.ino` if your board is wired differently.
+Adjust the pin definitions near the top of `circle_anycubic_monitor/circle_anycubic_monitor.ino` if your board is wired differently.
 
 If your display exposes a `BL` or `LED` pin, connect it to `3V3` for an always-on backlight, or wire it to a GPIO and adjust the firmware.
 
@@ -67,8 +67,8 @@ You also need the ESP32 board support package installed in Arduino IDE.
 
 1. Flash the firmware to the ESP32-C3.
 2. If no WiFi is configured, the device starts a setup access point:
-   - SSID: `CBM`
-   - Password: `circlebambu`
+   - SSID: `ANYCUBIC-KOBRA`
+   - Password: `anycubickobra`
    - IP address: `192.168.4.1`
 3. Open `http://192.168.4.1` in a browser.
 4. Enter WiFi, Home Assistant URL, and a long-lived access token.
@@ -78,7 +78,7 @@ You also need the ESP32 board support package installed in Arduino IDE.
 
 ## Home Assistant
 
-The firmware expects printer data to be available as Home Assistant entities. The exact entity names depend on your Bambu Lab integration and language settings.
+The firmware expects printer data to be available as Home Assistant entities. The exact entity names depend on your Anycubic integration and language settings.
 
 Common entity types include:
 

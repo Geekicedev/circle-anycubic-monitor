@@ -103,8 +103,8 @@ PrinterData data;
  * AP se spustí pouze pokud se zařízení nepřipojí
  * k uložené domácí WiFi.
  **********************************************************/
-const char* apSsid = "CBM";
-const char* apPass = "circlebambu";
+const char* apSsid = "ANYCUBIC-KOBRA";
+const char* apPass = "anycubickobra";
 
 /**********************************************************
  * TIMERS AND STATE FLAGS
@@ -406,14 +406,14 @@ String htmlPage() {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Circle Bambu Monitor</title>
+<title>Circle Anycubic Monitor</title>
 <style>
 body{background:#111;color:white;font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:20px;}
 .card{max-width:550px;margin:auto;background:#1c1c1e;padding:20px;border-radius:18px;}
 input,select{width:100%;padding:12px;margin-top:5px;margin-bottom:10px;border-radius:10px;border:none;background:#2c2c2e;color:white;box-sizing:border-box;}
-button{width:100%;padding:14px;border:none;border-radius:12px;background:#00AE42;color:white;font-size:18px;font-weight:bold;margin-top:10px;}
+button{width:100%;padding:14px;border:none;border-radius:12px;background:#0072CE;color:white;font-size:18px;font-weight:bold;margin-top:10px;}
 button.secondary{background:#3a3a3c;font-size:15px;padding:11px;}
-a{color:#00AE42;text-decoration:none;}
+a{color:#00A3E0;text-decoration:none;}
 a.danger{color:#ff453a;}
 label{display:block;margin-top:10px;}
 .small{color:#aaa;font-size:14px;line-height:1.4;}
@@ -428,7 +428,7 @@ label{display:block;margin-top:10px;}
 </head>
 <body>
 <div class="card">
-<h2>Circle Bambu Monitor</h2>
+<h2>Circle Anycubic Monitor</h2>
 <p class="small">Firmware: %FW_DISPLAY_VERSION%</p>
 
 <form action="/save" method="POST">
@@ -858,7 +858,7 @@ body{background:#111;color:white;font-family:-apple-system,BlinkMacSystemFont,sa
 .row{display:flex;justify-content:space-between;border-bottom:1px solid #333;padding:9px 0;gap:16px;}
 .key{color:#aaa;}
 .value{text-align:right;word-break:break-word;}
-a{color:#00AE42;text-decoration:none;}
+a{color:#00A3E0;text-decoration:none;}
 </style>
 </head>
 <body>
@@ -967,7 +967,6 @@ bool entityLooksUseful(String entityId, String friendlyName) {
          entityId.startsWith("number.") ||
          entityId.startsWith("text.") ||
          entityId.startsWith("switch.") ||
-         text.indexOf("bambu") >= 0 ||
          text.indexOf("ams") >= 0 ||
          text.indexOf("print") >= 0 ||
          text.indexOf("printer") >= 0 ||
@@ -1199,7 +1198,7 @@ String restartReturnPage(String title, String message, String guidance) {
 body{background:#111;color:white;font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:20px;}
 .card{max-width:550px;margin:auto;background:#1c1c1e;padding:20px;border-radius:18px;}
 .small{color:#aaa;font-size:14px;line-height:1.4;}
-a{color:#00AE42;text-decoration:none;}
+a{color:#00A3E0;text-decoration:none;}
 </style>
 </head>
 <body>
@@ -1257,7 +1256,7 @@ body{background:#111;color:white;font-family:-apple-system,BlinkMacSystemFont,sa
 .card{max-width:550px;margin:auto;background:#1c1c1e;padding:20px;border-radius:18px;}
 .warn{color:#ff453a;font-weight:bold;}
 button{width:100%;padding:14px;border:none;border-radius:12px;background:#ff453a;color:white;font-size:18px;font-weight:bold;margin-top:10px;}
-a{display:block;color:#00AE42;text-decoration:none;margin-top:18px;}
+a{display:block;color:#00A3E0;text-decoration:none;margin-top:18px;}
 </style>
 </head>
 <body>
@@ -1993,7 +1992,7 @@ String filamentText() {
 /**********************************************************
  * PREPARING PHASE TRANSLATIONS
  *
- * Převod interních Bambu Lab fází na čitelný text
+ * Internal printer phases translated into readable display text
  * pro displej.
  **********************************************************/
 String preparingText() {
@@ -2271,7 +2270,7 @@ void showBootMessage(String title, String detail) {
   displayedArcValue = 0;
   arcSmoothWasActive = false;
   lv_arc_set_value(progress_arc, 0);
-  lv_obj_set_style_arc_color(progress_arc, lv_color_hex(0x0A84FF), LV_PART_INDICATOR);
+  lv_obj_set_style_arc_color(progress_arc, lv_color_hex(0x0072CE), LV_PART_INDICATOR);
 
   lv_label_set_text(status_label, title.c_str());
   lv_label_set_text(center_label, "");
@@ -2310,7 +2309,7 @@ void setupLvglUi() {
   lv_obj_set_style_arc_width(progress_arc, 12, LV_PART_MAIN);
   lv_obj_set_style_arc_width(progress_arc, 12, LV_PART_INDICATOR);
   lv_obj_set_style_arc_color(progress_arc, lv_color_hex(0x303030), LV_PART_MAIN);
-  lv_obj_set_style_arc_color(progress_arc, lv_color_hex(0x00AE42), LV_PART_INDICATOR);
+  lv_obj_set_style_arc_color(progress_arc, lv_color_hex(0x0072CE), LV_PART_INDICATOR);
 
   status_label = lv_label_create(screen);
   lv_label_set_text(status_label, "Starting");
@@ -2365,7 +2364,7 @@ void setupLvglUi() {
   lv_obj_set_size(nozzle_icon, 16, 16);
   lv_obj_set_pos(nozzle_icon, 13, 4);
   lv_obj_set_style_line_width(nozzle_icon, 2, LV_PART_MAIN);
-  lv_obj_set_style_line_color(nozzle_icon, lv_color_hex(0x00AE42), LV_PART_MAIN);
+  lv_obj_set_style_line_color(nozzle_icon, lv_color_hex(0x00A3E0), LV_PART_MAIN);
   lv_obj_set_style_line_rounded(nozzle_icon, true, LV_PART_MAIN);
 
   nozzle_temp_label = lv_label_create(temp_row);
@@ -2381,7 +2380,7 @@ void setupLvglUi() {
   lv_obj_set_size(bed_icon, 18, 14);
   lv_obj_set_pos(bed_icon, 86, 5);
   lv_obj_set_style_line_width(bed_icon, 2, LV_PART_MAIN);
-  lv_obj_set_style_line_color(bed_icon, lv_color_hex(0x00AE42), LV_PART_MAIN);
+  lv_obj_set_style_line_color(bed_icon, lv_color_hex(0x00A3E0), LV_PART_MAIN);
   lv_obj_set_style_line_rounded(bed_icon, true, LV_PART_MAIN);
 
   bed_temp_label = lv_label_create(temp_row);
@@ -2396,7 +2395,7 @@ void setupLvglUi() {
   lv_label_set_text(detail_label, "");
   lv_obj_set_width(detail_label, 220);
   lv_obj_set_style_text_align(detail_label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-  lv_obj_set_style_text_color(detail_label, lv_color_hex(0x00AE42), LV_PART_MAIN);
+  lv_obj_set_style_text_color(detail_label, lv_color_hex(0x00A3E0), LV_PART_MAIN);
   lv_obj_set_style_text_font(detail_label, &lv_font_montserrat_20, LV_PART_MAIN);
   lv_obj_align(detail_label, LV_ALIGN_TOP_MID, 0, 194);
 }
@@ -2423,16 +2422,16 @@ void updateUi() {
 
   int arcValue = 0;
   bool smoothArc = false;
-  lv_color_t arcColor = lv_color_hex(0x00AE42);
+  lv_color_t arcColor = lv_color_hex(0x0072CE);
 
   if (serviceActive) {
     if (otaActive) {
       arcValue = otaProgress;
-      arcColor = lv_color_hex(0x00AE42);
+      arcColor = lv_color_hex(0x00A3E0);
     } else if (serviceTitle == "WS Reconnect") {
       int s = nowSec % 20;
       arcValue = s <= 10 ? s * 10 : (20 - s) * 10;
-      arcColor = lv_color_hex(0x0A84FF);
+      arcColor = lv_color_hex(0x0072CE);
     } else {
       arcValue = 100;
       arcColor = (nowSec % 2 == 0) ? lv_color_hex(0xF5272A) : lv_color_hex(0x303030);
@@ -2440,7 +2439,7 @@ void updateUi() {
 
   } else if (finishActive) {
     arcValue = 100;
-    arcColor = (nowSec % 2 == 0) ? lv_color_hex(0x00AE42) : lv_color_hex(0x303030);
+    arcColor = (nowSec % 2 == 0) ? lv_color_hex(0x00A3E0) : lv_color_hex(0x303030);
 
   } else if (objectDetection()) {
     arcValue = 100;
@@ -2454,7 +2453,7 @@ void updateUi() {
   } else if (isPrinting()) {
     arcValue = (int)realProgress();
     smoothArc = true;
-    arcColor = lv_color_hex(0x00AE42);
+    arcColor = lv_color_hex(0x00A3E0);
 
   } else if (isOfflineState()) {
     arcValue = ((nowSec % 60) * 100) / 59;
@@ -2462,12 +2461,12 @@ void updateUi() {
 
   } else if (isIdleOrOffline()) {
     arcValue = ((nowSec % 60) * 100) / 59;
-    arcColor = lv_color_hex(0x00AE42);
+    arcColor = lv_color_hex(0x00A3E0);
 
   } else {
     int s = nowSec % 20;
     arcValue = s <= 10 ? s * 10 : (20 - s) * 10;
-    arcColor = lv_color_hex(0x0A84FF);
+    arcColor = lv_color_hex(0x0072CE);
   }
 
   lv_arc_set_value(progress_arc, animatedArcValue(arcValue, smoothArc));
@@ -2578,7 +2577,7 @@ void setupTime() {
 void setupOta() {
   if (portalMode || WiFi.status() != WL_CONNECTED) return;
 
-  ArduinoOTA.setHostname("circle-bambu-monitor");
+  ArduinoOTA.setHostname("circle-anycubic-monitor");
 
   if (!cfg.otaPass.isEmpty()) {
     ArduinoOTA.setPassword(cfg.otaPass.c_str());

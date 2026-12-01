@@ -115,10 +115,22 @@ const char* apPass = "anycubickobra";
 unsigned long lastTick = 0;
 unsigned long lastUiUpdate = 0;
 unsigned long lastWsReconnectAttempt = 0;
+unsigned long lastWsRxMs = 0;
+unsigned long lastWsPingMs = 0;
+unsigned long lastWsHaPongMs = 0;
+unsigned long wsConnectionStartedMs = 0;
+unsigned long lastWsRestFallbackMs = 0;
+unsigned long lastRuntimeRestRequestMs = 0;
 unsigned long lastWifiReconnectAttempt = 0;
 
 const unsigned long uiUpdateInterval = 200;
-const unsigned long wsReconnectInterval = 10000;
+const unsigned long wsReconnectBaseInterval = 5000;
+const unsigned long wsReconnectMaxInterval = 30000;
+const unsigned long wsAuthTimeout = 20000;
+const unsigned long wsPingInterval = 20000;
+const unsigned long wsRxTimeout = 45000;
+const unsigned long wsRestFallbackInterval = 60000;
+const unsigned long runtimeRestRequestInterval = 1000;
 const unsigned long wifiReconnectInterval = 15000;
 const unsigned long initialStateTotalTimeout = 7000;
 const int initialStateRequestTimeout = 900;
@@ -134,6 +146,14 @@ bool uiDirty = true;
 bool haAuthInvalid = false;
 bool wsConnectFailed = false;
 bool wsNeedsReconnect = true;
+bool wsRefreshPending = false;
+bool wsHasConnectedOnce = false;
+bool wsFailureRecorded = false;
+bool runtimeStateRefreshActive = false;
+int runtimeStateRefreshIndex = 0;
+uint8_t wsConsecutiveFailures = 0;
+unsigned long wsReconnectDelayMs = wsReconnectBaseInterval;
+uint32_t wsReconnectCount = 0;
 volatile bool wifiDisconnectedEvent = false;
 volatile bool wifiGotIpEvent = false;
 bool otaReady = false;
@@ -141,6 +161,7 @@ bool otaActive = false;
 
 int wsNextId = 1;
 int wsSubscribeId = 0;
+int wsHeartbeatId = 0;
 int otaProgress = 0;
 
 /**********************************************************
@@ -898,6 +919,10 @@ a{color:#00A3E0;text-decoration:none;}
   addRow("WS Auth", wsAuthenticated ? "OK" : "No");
   addRow("WS Subscribed", wsSubscribed ? "OK" : "No");
   addRow("WS Connect Failed", wsConnectFailed ? "Yes" : "No");
+  addRow("Last WS RX", lastWsRxMs == 0 ? "Never" : String((millis() - lastWsRxMs) / 1000) + "s ago");
+  addRow("Last HA WS Pong", lastWsHaPongMs == 0 ? "Never" : String((millis() - lastWsHaPongMs) / 1000) + "s ago");
+  addRow("WS Reconnects", String(wsReconnectCount));
+  addRow("WS Retry Backoff", String(wsReconnectDelayMs / 1000) + "s");
   addRow("First HA read", firstHaReadDone ? "OK" : "No");
   addRow("OTA", otaReady ? (otaActive ? "Updating " + String(otaProgress) + "%" : "Ready") : "Disabled");
   addRow("OTA Password", cfg.otaPass.isEmpty() ? "Not set" : "Set");
@@ -1335,17 +1360,18 @@ float stateToFloat(String value) {
   return parsed;
 }
 
-bool isKnownEntity(String entityId) {
-  return entityId == cfg.entityPhase ||
-         entityId == cfg.entityStatus ||
-         entityId == cfg.entityProgress ||
-         entityId == cfg.entityFilament ||
-         entityId == cfg.entityFinishTime ||
-         entityId == cfg.entityNozzleTemp ||
-         entityId == cfg.entityBedTemp ||
-         entityId == cfg.entityCurrentLayer ||
-         entityId == cfg.entityTotalLayers ||
-         entityId == cfg.entityFilamentWeight;
+bool isKnownEntity(const char *entityId) {
+  if (entityId == nullptr) return false;
+  return cfg.entityPhase.equals(entityId) ||
+         cfg.entityStatus.equals(entityId) ||
+         cfg.entityProgress.equals(entityId) ||
+         cfg.entityFilament.equals(entityId) ||
+         cfg.entityFinishTime.equals(entityId) ||
+         cfg.entityNozzleTemp.equals(entityId) ||
+         cfg.entityBedTemp.equals(entityId) ||
+         cfg.entityCurrentLayer.equals(entityId) ||
+         cfg.entityTotalLayers.equals(entityId) ||
+         cfg.entityFilamentWeight.equals(entityId);
 }
 
 /**********************************************************
@@ -1353,28 +1379,29 @@ bool isKnownEntity(String entityId) {
  *
  * Aktualizuje interní data podle entity_id.
  **********************************************************/
-void updatePrinterData(String entityId, String state) {
-  state = normalizePrinterState(state);
+void updatePrinterData(const char *entityId, const char *rawState) {
+  if (entityId == nullptr || rawState == nullptr) return;
+  String state = normalizePrinterState(String(rawState));
 
-  if (entityId == cfg.entityPhase) {
+  if (cfg.entityPhase.equals(entityId)) {
     data.phase = state;
-  } else if (entityId == cfg.entityStatus) {
+  } else if (cfg.entityStatus.equals(entityId)) {
     data.status = state;
-  } else if (entityId == cfg.entityProgress) {
+  } else if (cfg.entityProgress.equals(entityId)) {
     data.progress = stateToFloat(state);
-  } else if (entityId == cfg.entityFilament) {
+  } else if (cfg.entityFilament.equals(entityId)) {
     data.filament = state;
-  } else if (entityId == cfg.entityFinishTime) {
+  } else if (cfg.entityFinishTime.equals(entityId)) {
     data.finishTime = state;
-  } else if (entityId == cfg.entityNozzleTemp) {
+  } else if (cfg.entityNozzleTemp.equals(entityId)) {
     data.nozzleTemp = stateToFloat(state);
-  } else if (entityId == cfg.entityBedTemp) {
+  } else if (cfg.entityBedTemp.equals(entityId)) {
     data.bedTemp = stateToFloat(state);
-  } else if (entityId == cfg.entityCurrentLayer) {
+  } else if (cfg.entityCurrentLayer.equals(entityId)) {
     data.currentLayer = stateToFloat(state);
-  } else if (entityId == cfg.entityTotalLayers) {
+  } else if (cfg.entityTotalLayers.equals(entityId)) {
     data.totalLayers = stateToFloat(state);
-  } else if (entityId == cfg.entityFilamentWeight) {
+  } else if (cfg.entityFilamentWeight.equals(entityId)) {
     data.filamentUsedMm = stateToFloat(state);
   }
 }
@@ -1442,7 +1469,7 @@ bool readOneInitialState(String entityId) {
 
   String state = doc["state"] | "";
 
-  updatePrinterData(entityId, state);
+  updatePrinterData(entityId.c_str(), state.c_str());
 
   Serial.print("REST state: ");
   Serial.print(entityId);
@@ -1500,6 +1527,7 @@ void readInitialStates(bool showProgress = true) {
 
   Serial.print("Initial states loaded: ");
   Serial.println(loaded);
+  lastWsRestFallbackMs = millis();
 }
 
 /**********************************************************
@@ -1509,6 +1537,49 @@ void readInitialStates(bool showProgress = true) {
  * Po připojení se přihlásí přes Long Lived Token
  * a odebírá state_changed eventy.
  **********************************************************/
+void recordWsFailure(const char *reason) {
+  if (!wsFailureRecorded) {
+    wsFailureRecorded = true;
+    if (wsConsecutiveFailures < 4) wsConsecutiveFailures++;
+
+    switch (wsConsecutiveFailures) {
+      case 0: wsReconnectDelayMs = wsReconnectBaseInterval; break;
+      case 1: wsReconnectDelayMs = 5000; break;
+      case 2: wsReconnectDelayMs = 10000; break;
+      case 3: wsReconnectDelayMs = 20000; break;
+      default: wsReconnectDelayMs = wsReconnectMaxInterval; break;
+    }
+  }
+
+  Serial.print("WS reconnect scheduled after ");
+  Serial.print(reason);
+  Serial.print("; backoff ");
+  Serial.print(wsReconnectDelayMs / 1000);
+  Serial.println("s");
+}
+
+void scheduleRuntimeStateRefresh() {
+  runtimeStateRefreshActive = true;
+  runtimeStateRefreshIndex = 0;
+  lastRuntimeRestRequestMs = 0;
+}
+
+String configuredEntityAt(int index) {
+  switch (index) {
+    case 0: return cfg.entityPhase;
+    case 1: return cfg.entityStatus;
+    case 2: return cfg.entityProgress;
+    case 3: return cfg.entityFilament;
+    case 4: return cfg.entityFinishTime;
+    case 5: return cfg.entityNozzleTemp;
+    case 6: return cfg.entityBedTemp;
+    case 7: return cfg.entityCurrentLayer;
+    case 8: return cfg.entityTotalLayers;
+    case 9: return cfg.entityFilamentWeight;
+    default: return "";
+  }
+}
+
 void subscribeStateChanged() {
   int id = wsNextId++;
   wsSubscribeId = id;
@@ -1519,7 +1590,11 @@ void subscribeStateChanged() {
   msg += ",\"type\":\"subscribe_events\",\"event_type\":\"state_changed\"}";
 
   Serial.println("Subscribing to state_changed...");
-  wsClient.send(msg);
+  if (!wsClient.available() || !wsClient.send(msg)) {
+    Serial.println("WS subscribe send failed: socket is closed");
+    wsNeedsReconnect = true;
+    recordWsFailure("subscribe send failure");
+  }
 }
 
 void handleWsStateChanged(const char *msg) {
@@ -1545,16 +1620,16 @@ void handleWsStateChanged(const char *msg) {
     return;
   }
 
-  String type = doc["type"] | "";
-  if (type != "event") return;
+  const char *type = doc["type"] | "";
+  if (strcmp(type, "event") != 0) return;
 
-  String eventType = doc["event"]["event_type"] | "";
-  if (eventType != "state_changed") return;
+  const char *eventType = doc["event"]["event_type"] | "";
+  if (strcmp(eventType, "state_changed") != 0) return;
 
-  String entityId = doc["event"]["data"]["entity_id"] | "";
-  String state = doc["event"]["data"]["new_state"]["state"] | "";
+  const char *entityId = doc["event"]["data"]["entity_id"] | "";
+  const char *state = doc["event"]["data"]["new_state"]["state"] | "";
 
-  if (entityId == "") return;
+  if (entityId[0] == '\0') return;
 
   if (!isKnownEntity(entityId)) return;
 
@@ -1573,6 +1648,7 @@ void onWsMessage(WebsocketsMessage message) {
   // Parse the message buffer in place to avoid a full-size extra heap copy.
   const char *msg = message.c_str();
   if (msg == nullptr) return;
+  lastWsRxMs = millis();
 
   if (strstr(msg, "\"type\":\"auth_required\"") != nullptr) {
     Serial.println("WS auth_required");
@@ -1581,7 +1657,13 @@ void onWsMessage(WebsocketsMessage message) {
     auth += cfg.haToken;
     auth += "\"}";
 
-    wsClient.send(auth);
+    if (!wsClient.available() || !wsClient.send(auth)) {
+      Serial.println("WS auth send failed: socket is closed");
+      wsNeedsReconnect = true;
+      recordWsFailure("auth send failure");
+    } else {
+      Serial.println("WS auth message sent");
+    }
     return;
   }
 
@@ -1589,6 +1671,9 @@ void onWsMessage(WebsocketsMessage message) {
     Serial.println("WS AUTH OK");
     wsAuthenticated = true;
     haAuthInvalid = false;
+    wsConsecutiveFailures = 0;
+    wsReconnectDelayMs = wsReconnectBaseInterval;
+    wsFailureRecorded = false;
     subscribeStateChanged();
     uiDirty = true;
     return;
@@ -1596,10 +1681,26 @@ void onWsMessage(WebsocketsMessage message) {
 
   if (strstr(msg, "\"type\":\"auth_invalid\"") != nullptr) {
     Serial.println("WS AUTH INVALID");
+    StaticJsonDocument<256> authError;
+    if (!deserializeJson(authError, msg) && authError["message"].is<const char*>()) {
+      Serial.print("HA auth error: ");
+      Serial.println(authError["message"].as<const char*>());
+    }
     wsAuthenticated = false;
     wsSubscribed = false;
     haAuthInvalid = true;
+    wsNeedsReconnect = true;
+    recordWsFailure("HA rejected authentication");
     uiDirty = true;
+    return;
+  }
+
+  if (strstr(msg, "\"type\":\"pong\"") != nullptr) {
+    StaticJsonDocument<128> doc;
+    DeserializationError error = deserializeJson(doc, msg);
+    if (!error && (int)(doc["id"] | 0) == wsHeartbeatId) {
+      lastWsHaPongMs = millis();
+    }
     return;
   }
 
@@ -1621,8 +1722,14 @@ void onWsMessage(WebsocketsMessage message) {
 
       if (success) {
         Serial.println("WS SUBSCRIBE OK");
+        lastWsHaPongMs = millis();
+        wsConsecutiveFailures = 0;
+        wsReconnectDelayMs = wsReconnectBaseInterval;
+        wsFailureRecorded = false;
       } else {
         Serial.println("WS SUBSCRIBE FAILED");
+        recordWsFailure("state_changed subscription rejected");
+        wsNeedsReconnect = true;
       }
 
       uiDirty = true;
@@ -1644,25 +1751,39 @@ void onWsMessage(WebsocketsMessage message) {
 
 void onWsEvent(WebsocketsEvent event, String eventData) {
   if (event == WebsocketsEvent::ConnectionOpened) {
-    Serial.println("WebSocket connected");
+    Serial.println("WebSocket transport opened");
+    wsConnectionStartedMs = millis();
+    lastWsRxMs = millis();
+    lastWsHaPongMs = 0;
+    lastWsPingMs = lastWsRxMs;
     wsConnectFailed = false;
     uiDirty = true;
   }
 
   if (event == WebsocketsEvent::ConnectionClosed) {
-    Serial.println("WebSocket disconnected");
+    Serial.print("WebSocket connection closed: ");
+    Serial.println(eventData);
     wsAuthenticated = false;
     wsSubscribed = false;
     wsConnectFailed = true;
     wsNeedsReconnect = true;
+    recordWsFailure("connection closed");
     uiDirty = true;
   }
 
   if (event == WebsocketsEvent::GotPing) {
-    Serial.println("WS Ping");
+    lastWsRxMs = millis();
+    if (wsClient.available() && wsClient.pong(eventData)) {
+      Serial.println("WS control PING received; control PONG sent");
+    } else {
+      Serial.println("WS control PING received; control PONG send failed");
+      wsNeedsReconnect = true;
+      recordWsFailure("control PONG send failure");
+    }
   }
 
   if (event == WebsocketsEvent::GotPong) {
+    lastWsRxMs = millis();
     Serial.println("WS Pong");
   }
 }
@@ -1671,26 +1792,48 @@ bool connectWebSocket() {
   if (cfg.haUrl.isEmpty() || cfg.haToken.isEmpty()) return false;
   if (WiFi.status() != WL_CONNECTED) return false;
 
+  lastWsReconnectAttempt = millis();
+
   String url = buildWsUrl();
 
   Serial.print("Connecting WebSocket: ");
   Serial.println(url);
 
+  // TinyWebsockets has no setReconnectInterval(); reconnect scheduling is
+  // handled by the main loop. Dispose of any live/stale connection first.
+  if (wsClient.available()) {
+    Serial.println("Closing previous WebSocket before connect");
+    wsClient.close();
+  }
+
   wsClient.onMessage(onWsMessage);
   wsClient.onEvent(onWsEvent);
 
+  wsFailureRecorded = false;
   bool ok = wsClient.connect(url);
 
   if (ok) {
     Serial.println("WS connect OK");
+    if (wsHasConnectedOnce) {
+      wsReconnectCount++;
+    } else {
+      wsHasConnectedOnce = true;
+    }
+    lastWsRxMs = millis();
+    lastWsPingMs = lastWsRxMs;
+    lastWsHaPongMs = 0;
+    wsConnectionStartedMs = lastWsRxMs;
     wsConnectFailed = false;
     wsNeedsReconnect = false;
     return true;
   }
 
   Serial.println("WS connect failed");
+  Serial.print("WS close reason code: ");
+  Serial.println((int)wsClient.getCloseReason());
   wsConnectFailed = true;
   wsNeedsReconnect = true;
+  recordWsFailure("WebSocket TCP/HTTP upgrade failed");
   return false;
 }
 
@@ -2717,6 +2860,10 @@ void loop() {
       ArduinoOTA.handle();
     }
 
+    // Keep TinyWebsockets polling on every fast loop pass. In particular,
+    // GotPing is only dispatched by poll(), where onWsEvent sends the PONG.
+    wsClient.poll();
+
     if (otaActive) {
       if (uiDirty || millis() - lastUiUpdate > uiUpdateInterval) {
         uiDirty = false;
@@ -2729,9 +2876,45 @@ void loop() {
       return;
     }
 
-    wsClient.poll();
+    if (wsClient.available() && !wsSubscribed && wsConnectionStartedMs > 0 &&
+        millis() - wsConnectionStartedMs >= wsAuthTimeout) {
+      Serial.println("WS auth/subscription handshake timeout; closing socket");
+      wsNeedsReconnect = true;
+      wsConnectFailed = true;
+      recordWsFailure("HA auth/subscription timeout");
+      wsClient.close();
+      uiDirty = true;
+    }
+
+    if (wsAuthenticated && wsSubscribed && lastWsHaPongMs > 0 &&
+        millis() - lastWsHaPongMs >= wsRxTimeout) {
+      Serial.println("HA WS pong watchdog expired; closing stale connection");
+      wsRefreshPending = true;
+      wsAuthenticated = false;
+      wsSubscribed = false;
+      wsNeedsReconnect = true;
+      wsConnectFailed = true;
+      recordWsFailure("HA application PONG timeout");
+      wsClient.close();
+      uiDirty = true;
+    }
+
+    if (wsAuthenticated && wsSubscribed &&
+        millis() - lastWsPingMs >= wsPingInterval) {
+      lastWsPingMs = millis();
+      wsHeartbeatId = wsNextId++;
+      String ping = "{\"id\":";
+      ping += String(wsHeartbeatId);
+      ping += ",\"type\":\"ping\"}";
+      if (!wsClient.available() || !wsClient.send(ping)) {
+        Serial.println("HA WS heartbeat send failed");
+        wsNeedsReconnect = true;
+        recordWsFailure("HA heartbeat send failure");
+      }
+    }
+
     if ((wsNeedsReconnect || !wsClient.available()) &&
-        millis() - lastWsReconnectAttempt >= wsReconnectInterval) {
+        millis() - lastWsReconnectAttempt >= wsReconnectDelayMs) {
       lastWsReconnectAttempt = millis();
 
       wsAuthenticated = false;
@@ -2739,6 +2922,33 @@ void loop() {
       connectWebSocket();
 
       uiDirty = true;
+    }
+
+    if (wsRefreshPending && wsAuthenticated && wsSubscribed) {
+      wsRefreshPending = false;
+      Serial.println("Scheduling HA state refresh after WS watchdog reconnect");
+      scheduleRuntimeStateRefresh();
+    }
+
+    if (!wsAuthenticated && !wsClient.available() &&
+        !cfg.haUrl.isEmpty() && !cfg.haToken.isEmpty() &&
+        !runtimeStateRefreshActive &&
+        millis() - lastWsRestFallbackMs >= wsRestFallbackInterval) {
+      lastWsRestFallbackMs = millis();
+      Serial.println("WS unauthenticated; scheduling periodic REST fallback refresh");
+      scheduleRuntimeStateRefresh();
+    }
+
+    if (runtimeStateRefreshActive &&
+        millis() - lastRuntimeRestRequestMs >= runtimeRestRequestInterval) {
+      if (runtimeStateRefreshIndex >= 10) {
+        runtimeStateRefreshActive = false;
+        Serial.println("Runtime HA REST refresh complete");
+      } else {
+        String entityId = configuredEntityAt(runtimeStateRefreshIndex++);
+        lastRuntimeRestRequestMs = millis();
+        readOneInitialState(entityId);
+      }
     }
   }
 

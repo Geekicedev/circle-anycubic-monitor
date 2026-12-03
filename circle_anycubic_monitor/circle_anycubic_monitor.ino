@@ -5,7 +5,6 @@
 #include <HTTPClient.h>
 #include <ArduinoOTA.h>
 #include <ArduinoJson.h>
-#include <ArduinoWebsockets.h>
 
 #include <SPI.h>
 #include <Adafruit_GFX.h>
@@ -14,8 +13,7 @@
 #include <time.h>
 #include <stdlib.h>
 #include <string.h>
-
-using namespace websockets;
+#include <esp_system.h>
 
 /**********************************************************
  * FIRMWARE VERSION
@@ -39,12 +37,23 @@ static lv_display_t *disp;
 static lv_color_t draw_buf[240 * 40];
 
 /**********************************************************
- * WEB SERVER / STORAGE / WEBSOCKET OBJECTS
+ * WEB SERVER / STORAGE / HA HTTP CLIENT
  **********************************************************/
 WebServer server(80);
 DNSServer dnsServer;
 Preferences prefs;
-WebsocketsClient wsClient;
+unsigned long lastHaPollMs = 0;
+unsigned long lastHaSuccessMs = 0;
+unsigned long haReconnectDelayMs = 5000;
+uint8_t haConsecutiveFailures = 0;
+uint32_t haRequestCount = 0;
+uint32_t haFailureCount = 0;
+String haLastError = "Not polled";
+const unsigned long haPollInterval = 2000;
+const unsigned long haPollMaxInterval = 30000;
+const int haRequestTimeout = 2500;
+esp_reset_reason_t lastResetReason = ESP_RST_UNKNOWN;
+String buildMonitorUrl();
 
 /**********************************************************
  * CONFIGURATION STRUCTURE
@@ -81,7 +90,7 @@ struct Config {
  *
  * Aktuální hodnoty z Home Assistantu.
  * Plní se jednorázově přes REST při startu
- * a potom živě přes WebSocket.
+ * e poi aggiornata tramite polling HTTP compatto.
  **********************************************************/
 struct PrinterData {
   String phase = "";
@@ -114,23 +123,9 @@ const char* apPass = "anycubickobra";
  **********************************************************/
 unsigned long lastTick = 0;
 unsigned long lastUiUpdate = 0;
-unsigned long lastWsReconnectAttempt = 0;
-unsigned long lastWsRxMs = 0;
-unsigned long lastWsPingMs = 0;
-unsigned long lastWsHaPongMs = 0;
-unsigned long wsConnectionStartedMs = 0;
-unsigned long lastWsRestFallbackMs = 0;
-unsigned long lastRuntimeRestRequestMs = 0;
 unsigned long lastWifiReconnectAttempt = 0;
 
 const unsigned long uiUpdateInterval = 200;
-const unsigned long wsReconnectBaseInterval = 5000;
-const unsigned long wsReconnectMaxInterval = 30000;
-const unsigned long wsAuthTimeout = 20000;
-const unsigned long wsPingInterval = 20000;
-const unsigned long wsRxTimeout = 45000;
-const unsigned long wsRestFallbackInterval = 60000;
-const unsigned long runtimeRestRequestInterval = 1000;
 const unsigned long wifiReconnectInterval = 15000;
 const unsigned long initialStateTotalTimeout = 7000;
 const int initialStateRequestTimeout = 900;
@@ -139,29 +134,37 @@ const char* defaultTzName = "UTC+1 - Czech Republic, Germany, France, Italy";
 const char* defaultTzPosix = "CET-1CEST,M3.5.0,M10.5.0/3";
 
 bool portalMode = false;
-bool wsAuthenticated = false;
-bool wsSubscribed = false;
 bool firstHaReadDone = false;
 bool uiDirty = true;
 bool haAuthInvalid = false;
-bool wsConnectFailed = false;
-bool wsNeedsReconnect = true;
-bool wsRefreshPending = false;
-bool wsHasConnectedOnce = false;
-bool wsFailureRecorded = false;
-bool runtimeStateRefreshActive = false;
-int runtimeStateRefreshIndex = 0;
-uint8_t wsConsecutiveFailures = 0;
-unsigned long wsReconnectDelayMs = wsReconnectBaseInterval;
-uint32_t wsReconnectCount = 0;
+bool haRequestFailed = false;
 volatile bool wifiDisconnectedEvent = false;
 volatile bool wifiGotIpEvent = false;
 bool otaReady = false;
 bool otaActive = false;
 
-int wsNextId = 1;
-int wsSubscribeId = 0;
-int wsHeartbeatId = 0;
+const char *resetReasonName(esp_reset_reason_t reason) {
+  switch (reason) {
+    case ESP_RST_POWERON: return "POWERON";
+    case ESP_RST_EXT: return "EXT";
+    case ESP_RST_SW: return "SW";
+    case ESP_RST_PANIC: return "PANIC";
+    case ESP_RST_INT_WDT: return "INT_WDT";
+    case ESP_RST_TASK_WDT: return "TASK_WDT";
+    case ESP_RST_WDT: return "WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT: return "BROWNOUT";
+    case ESP_RST_SDIO: return "SDIO";
+    case ESP_RST_USB: return "USB";
+    case ESP_RST_JTAG: return "JTAG";
+    case ESP_RST_EFUSE: return "EFUSE";
+    case ESP_RST_PWR_GLITCH: return "PWR_GLITCH";
+    case ESP_RST_CPU_LOCKUP: return "CPU_LOCKUP";
+    case ESP_RST_UNKNOWN:
+    default: return "UNKNOWN";
+  }
+}
+
 int otaProgress = 0;
 
 /**********************************************************
@@ -865,7 +868,7 @@ window.addEventListener('load',setupTimeZoneAutocomplete);
  * Jednoduchá diagnostická stránka:
  * - IP adresa
  * - WiFi RSSI
- * - stav WebSocketu
+ * - stato delle richieste HTTP Home Assistant
  * - aktuální data tiskárny
  **********************************************************/
 String diagnosticsPage() {
@@ -907,6 +910,7 @@ a{color:#00A3E0;text-decoration:none;}
   };
 
   addRow("Firmware", FW_VERSION);
+  addRow("Last Reset Reason", resetReasonName(lastResetReason));
   addRow("Mode", portalMode ? "AP Portal" : "WiFi Client");
   addRow("WiFi", WiFi.status() == WL_CONNECTED ? "Connected" : "Disconnected");
   addRow("IP", WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString());
@@ -914,15 +918,15 @@ a{color:#00A3E0;text-decoration:none;}
   addRow("Free heap", String(ESP.getFreeHeap()));
   addRow("HA URL", cfg.haUrl);
   addRow("HA Auth Invalid", haAuthInvalid ? "Yes" : "No");
+  addRow("HA Endpoint", buildMonitorUrl());
+  addRow("HA Requests", String(haRequestCount));
+  addRow("HA Failures", String(haFailureCount));
+  addRow("HA Last Error", haLastError);
+  addRow("HA Last Success", lastHaSuccessMs == 0 ? "Never" : String((millis() - lastHaSuccessMs) / 1000) + "s ago");
+  addRow("HA Retry Delay", String(haReconnectDelayMs / 1000) + "s");
+  addRow("HA Request Failed", haRequestFailed ? "Yes" : "No");
   addRow("Time Zone", cfg.tzName);
   addRow("POSIX TZ", cfg.tzPosix);
-  addRow("WS Auth", wsAuthenticated ? "OK" : "No");
-  addRow("WS Subscribed", wsSubscribed ? "OK" : "No");
-  addRow("WS Connect Failed", wsConnectFailed ? "Yes" : "No");
-  addRow("Last WS RX", lastWsRxMs == 0 ? "Never" : String((millis() - lastWsRxMs) / 1000) + "s ago");
-  addRow("Last HA WS Pong", lastWsHaPongMs == 0 ? "Never" : String((millis() - lastWsHaPongMs) / 1000) + "s ago");
-  addRow("WS Reconnects", String(wsReconnectCount));
-  addRow("WS Retry Backoff", String(wsReconnectDelayMs / 1000) + "s");
   addRow("First HA read", firstHaReadDone ? "OK" : "No");
   addRow("OTA", otaReady ? (otaActive ? "Updating " + String(otaProgress) + "%" : "Ready") : "Disabled");
   addRow("OTA Password", cfg.otaPass.isEmpty() ? "Not set" : "Set");
@@ -1231,6 +1235,14 @@ bool connectWifi() {
 
   showBootMessage("WiFi", "Connecting");
 
+  // Let the display finish its initial refresh before the radio starts its
+  // highest-current association work. Yield keeps the ESP32 scheduler active.
+  uint32_t wifiStartDelayMs = millis();
+  while (millis() - wifiStartDelayMs < 250) {
+    serviceDisplayDuringSetup(10);
+    yield();
+  }
+
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.setTxPower(WIFI_POWER_11dBm);
@@ -1291,61 +1303,55 @@ String normalizedHaUrl() {
   return url;
 }
 
-String buildRestUrl(String entityId) {
+String buildMonitorUrl() {
   String url = normalizedHaUrl();
-  url += "/api/states/";
-  url += entityId;
-  return url;
-}
-
-String buildWsUrl() {
-  String url = normalizedHaUrl();
-
-  if (url.startsWith("https://")) {
-    url.replace("https://", "wss://");
-  } else if (url.startsWith("http://")) {
-    url.replace("http://", "ws://");
-  } else {
-    url = "ws://" + url;
-  }
-
-  url += "/api/websocket";
+  url += "/api/anycubic_monitor/v1/status";
   return url;
 }
 
 /**********************************************************
  * DATA CONVERSION HELPERS
  **********************************************************/
-String normalizePrinterState(String value) {
-  value.trim();
-
-  if (value.equalsIgnoreCase("none") ||
-      value.equalsIgnoreCase("null")) {
-    return "";
-  }
-
-  if (value.equalsIgnoreCase("unavailable")) {
-    return "unavailable";
-  }
-
+const char *trimmedState(const char *value) {
+  if (value == nullptr) return "";
+  while (*value == ' ' || *value == '\t' || *value == '\r' || *value == '\n') value++;
   return value;
 }
 
-float stateToFloat(String value) {
-  value.trim();
+bool stateEqualsIgnoreCase(const char *left, const char *right) {
+  if (left == nullptr || right == nullptr) return false;
+  while (*left != '\0' && *right != '\0') {
+    char a = (*left >= 'A' && *left <= 'Z') ? (*left - 'A' + 'a') : *left;
+    char b = (*right >= 'A' && *right <= 'Z') ? (*right - 'A' + 'a') : *right;
+    if (a != b) return false;
+    left++;
+    right++;
+  }
+  while (*left == ' ' || *left == '\t' || *left == '\r' || *left == '\n') left++;
+  while (*right == ' ' || *right == '\t' || *right == '\r' || *right == '\n') right++;
+  return *left == '\0' && *right == '\0';
+}
 
-  if (value.isEmpty() ||
-      value.equalsIgnoreCase("unknown") ||
-      value.equalsIgnoreCase("unavailable") ||
-      value.equalsIgnoreCase("none") ||
-      value.equalsIgnoreCase("null")) {
+const char *normalizePrinterState(const char *value) {
+  value = trimmedState(value);
+  if (stateEqualsIgnoreCase(value, "none") || stateEqualsIgnoreCase(value, "null")) return "";
+  return value;
+}
+
+float stateToFloat(const char *value) {
+  value = trimmedState(value);
+  if (*value == '\0' ||
+      stateEqualsIgnoreCase(value, "unknown") ||
+      stateEqualsIgnoreCase(value, "unavailable") ||
+      stateEqualsIgnoreCase(value, "none") ||
+      stateEqualsIgnoreCase(value, "null")) {
     return NAN;
   }
 
   char *endPtr = nullptr;
-  float parsed = strtof(value.c_str(), &endPtr);
+  float parsed = strtof(value, &endPtr);
 
-  if (endPtr == value.c_str()) {
+  if (endPtr == value) {
     return NAN;
   }
 
@@ -1381,18 +1387,22 @@ bool isKnownEntity(const char *entityId) {
  **********************************************************/
 void updatePrinterData(const char *entityId, const char *rawState) {
   if (entityId == nullptr || rawState == nullptr) return;
-  String state = normalizePrinterState(String(rawState));
+  const char *state = normalizePrinterState(rawState);
 
   if (cfg.entityPhase.equals(entityId)) {
     data.phase = state;
+    data.phase.trim();
   } else if (cfg.entityStatus.equals(entityId)) {
     data.status = state;
+    data.status.trim();
   } else if (cfg.entityProgress.equals(entityId)) {
     data.progress = stateToFloat(state);
   } else if (cfg.entityFilament.equals(entityId)) {
     data.filament = state;
+    data.filament.trim();
   } else if (cfg.entityFinishTime.equals(entityId)) {
     data.finishTime = state;
+    data.finishTime.trim();
   } else if (cfg.entityNozzleTemp.equals(entityId)) {
     data.nozzleTemp = stateToFloat(state);
   } else if (cfg.entityBedTemp.equals(entityId)) {
@@ -1420,421 +1430,89 @@ void serviceUiDuringRest() {
 }
 
 /**********************************************************
- * HOME ASSISTANT REST API
- *
- * Used during startup to populate state before the WebSocket events arrive.
+ * HOME ASSISTANT COMPACT JSON API
  **********************************************************/
-bool readOneInitialState(String entityId) {
-  if (entityId.isEmpty()) return false;
+void recordHaFailure(const char *reason) {
+  haLastError = reason;
+  haFailureCount++;
+  if (haConsecutiveFailures < 4) haConsecutiveFailures++;
+  haReconnectDelayMs = 5000UL << (haConsecutiveFailures - 1);
+  if (haReconnectDelayMs > haPollMaxInterval) haReconnectDelayMs = haPollMaxInterval;
+  haRequestFailed = true;
+  uiDirty = true;
+}
 
+bool readPrinterSnapshot() {
+  if (WiFi.status() != WL_CONNECTED || cfg.haUrl.isEmpty() || cfg.haToken.isEmpty()) return false;
   HTTPClient http;
-
-  http.begin(buildRestUrl(entityId));
+  http.begin(buildMonitorUrl());
   http.useHTTP10(true);
   http.setReuse(false);
-  http.setConnectTimeout(initialStateRequestTimeout);
-  http.setTimeout(initialStateRequestTimeout);
+  http.setConnectTimeout(haRequestTimeout);
+  http.setTimeout(haRequestTimeout);
   http.addHeader("Authorization", "Bearer " + cfg.haToken);
-  http.addHeader("Content-Type", "application/json");
-
+  http.addHeader("Accept", "application/json");
+  haRequestCount++;
   int code = http.GET();
-
-  if (code != 200) {
-    Serial.print("REST state error ");
-    Serial.print(code);
-    Serial.print(" for ");
-    Serial.println(entityId);
+  if (code != HTTP_CODE_OK) {
+    haAuthInvalid = code == HTTP_CODE_UNAUTHORIZED;
+    String reason = code == HTTP_CODE_UNAUTHORIZED ? "Unauthorized: check HA token" : "HTTP error " + String(code);
     http.end();
+    recordHaFailure(reason.c_str());
+    Serial.println(haLastError);
     return false;
   }
 
-  StaticJsonDocument<64> filter;
-  filter["state"] = true;
-  StaticJsonDocument<256> doc;
-  DeserializationError error = deserializeJson(
-    doc,
-    http.getStream(),
-    DeserializationOption::Filter(filter)
-  );
-
+  StaticJsonDocument<512> doc;
+  DeserializationError error = deserializeJson(doc, http.getStream());
   http.end();
-
   if (error) {
-    Serial.print("REST state JSON error for ");
-    Serial.print(entityId);
-    Serial.print(": ");
-    Serial.println(error.c_str());
+    String reason = String("JSON error: ") + error.c_str();
+    recordHaFailure(reason.c_str());
     return false;
   }
 
-  String state = doc["state"] | "";
+  auto textValue = [&](const char *key) -> const char * {
+    JsonVariantConst value = doc[key];
+    if (value.is<const char *>()) {
+      const char *text = value.as<const char *>();
+      if (text == nullptr || strcmp(text, "unknown") == 0 || strcmp(text, "unavailable") == 0) return "";
+      return text;
+    }
+    return "";
+  };
+  auto numberValue = [&](const char *key) -> float {
+    JsonVariantConst value = doc[key];
+    if (value.isNull() || value.is<const char *>()) return NAN;
+    float number = value.as<float>();
+    return isfinite(number) ? number : NAN;
+  };
 
-  updatePrinterData(entityId.c_str(), state.c_str());
+  data.phase = textValue("phase");
+  data.status = textValue("status");
+  data.filament = textValue("filament");
+  data.finishTime = textValue("finish_time");
+  data.progress = numberValue("progress");
+  data.nozzleTemp = numberValue("nozzle");
+  data.bedTemp = numberValue("bed");
+  data.currentLayer = numberValue("layer");
+  data.totalLayers = numberValue("layers");
+  data.filamentUsedMm = numberValue("filament_used");
 
-  Serial.print("REST state: ");
-  Serial.print(entityId);
-  Serial.print(" = ");
-  Serial.println(state);
-
+  lastHaSuccessMs = millis();
+  haLastError = "None";
+  haConsecutiveFailures = 0;
+  haReconnectDelayMs = haPollInterval;
+  haRequestFailed = false;
+  haAuthInvalid = false;
+  firstHaReadDone = true;
+  uiDirty = true;
   return true;
 }
 
 void readInitialStates(bool showProgress = true) {
-  if (WiFi.status() != WL_CONNECTED) return;
-  if (cfg.haUrl.isEmpty() || cfg.haToken.isEmpty()) return;
-
-  Serial.println(showProgress ? "Reading initial HA states..." : "Refreshing HA states...");
-
-  int loaded = 0;
-  unsigned long start = millis();
-
-  const int totalEntities = 10;
-  String entities[totalEntities] = {
-    cfg.entityPhase,
-    cfg.entityStatus,
-    cfg.entityProgress,
-    cfg.entityFilament,
-    cfg.entityFinishTime,
-    cfg.entityNozzleTemp,
-    cfg.entityBedTemp,
-    cfg.entityCurrentLayer,
-    cfg.entityTotalLayers,
-    cfg.entityFilamentWeight
-  };
-
-  for (int i = 0; i < totalEntities; i++) {
-    if (millis() - start > initialStateTotalTimeout) {
-      Serial.println("Initial HA states timeout, continuing boot.");
-      if (showProgress) {
-        showBootMessage("HA", "REST timeout");
-      }
-      serviceUiDuringRest();
-      break;
-    }
-
-    if (showProgress) {
-      showBootMessage("HA", "Reading " + String(i + 1) + "/" + String(totalEntities));
-    }
-    loaded += readOneInitialState(entities[i]) ? 1 : 0;
-    serviceUiDuringRest();
-  }
-
-  if (loaded > 0) {
-    firstHaReadDone = true;
-  }
-
-  uiDirty = true;
-
-  Serial.print("Initial states loaded: ");
-  Serial.println(loaded);
-  lastWsRestFallbackMs = millis();
-}
-
-/**********************************************************
- * HOME ASSISTANT WEBSOCKET API
- *
- * Živé změny stavů z Home Assistantu.
- * Po připojení se přihlásí přes Long Lived Token
- * a odebírá state_changed eventy.
- **********************************************************/
-void recordWsFailure(const char *reason) {
-  if (!wsFailureRecorded) {
-    wsFailureRecorded = true;
-    if (wsConsecutiveFailures < 4) wsConsecutiveFailures++;
-
-    switch (wsConsecutiveFailures) {
-      case 0: wsReconnectDelayMs = wsReconnectBaseInterval; break;
-      case 1: wsReconnectDelayMs = 5000; break;
-      case 2: wsReconnectDelayMs = 10000; break;
-      case 3: wsReconnectDelayMs = 20000; break;
-      default: wsReconnectDelayMs = wsReconnectMaxInterval; break;
-    }
-  }
-
-  Serial.print("WS reconnect scheduled after ");
-  Serial.print(reason);
-  Serial.print("; backoff ");
-  Serial.print(wsReconnectDelayMs / 1000);
-  Serial.println("s");
-}
-
-void scheduleRuntimeStateRefresh() {
-  runtimeStateRefreshActive = true;
-  runtimeStateRefreshIndex = 0;
-  lastRuntimeRestRequestMs = 0;
-}
-
-String configuredEntityAt(int index) {
-  switch (index) {
-    case 0: return cfg.entityPhase;
-    case 1: return cfg.entityStatus;
-    case 2: return cfg.entityProgress;
-    case 3: return cfg.entityFilament;
-    case 4: return cfg.entityFinishTime;
-    case 5: return cfg.entityNozzleTemp;
-    case 6: return cfg.entityBedTemp;
-    case 7: return cfg.entityCurrentLayer;
-    case 8: return cfg.entityTotalLayers;
-    case 9: return cfg.entityFilamentWeight;
-    default: return "";
-  }
-}
-
-void subscribeStateChanged() {
-  int id = wsNextId++;
-  wsSubscribeId = id;
-  wsSubscribed = false;
-
-  String msg = "{\"id\":";
-  msg += String(id);
-  msg += ",\"type\":\"subscribe_events\",\"event_type\":\"state_changed\"}";
-
-  Serial.println("Subscribing to state_changed...");
-  if (!wsClient.available() || !wsClient.send(msg)) {
-    Serial.println("WS subscribe send failed: socket is closed");
-    wsNeedsReconnect = true;
-    recordWsFailure("subscribe send failure");
-  }
-}
-
-void handleWsStateChanged(const char *msg) {
-  // HA events include complete attributes, sometimes with large metadata
-  // objects the monitor never reads. Filter them before parsing to limit heap
-  // use for every state_changed event received on the shared WebSocket.
-  StaticJsonDocument<256> filter;
-  filter["type"] = true;
-  filter["event"]["event_type"] = true;
-  filter["event"]["data"]["entity_id"] = true;
-  filter["event"]["data"]["new_state"]["state"] = true;
-  StaticJsonDocument<512> doc;
-
-  DeserializationError error = deserializeJson(
-    doc,
-    msg,
-    DeserializationOption::Filter(filter)
-  );
-
-  if (error) {
-    Serial.print("WS JSON error: ");
-    Serial.println(error.c_str());
-    return;
-  }
-
-  const char *type = doc["type"] | "";
-  if (strcmp(type, "event") != 0) return;
-
-  const char *eventType = doc["event"]["event_type"] | "";
-  if (strcmp(eventType, "state_changed") != 0) return;
-
-  const char *entityId = doc["event"]["data"]["entity_id"] | "";
-  const char *state = doc["event"]["data"]["new_state"]["state"] | "";
-
-  if (entityId[0] == '\0') return;
-
-  if (!isKnownEntity(entityId)) return;
-
-  updatePrinterData(entityId, state);
-  firstHaReadDone = true;
-  uiDirty = true;
-
-  Serial.print("WS update: ");
-  Serial.print(entityId);
-  Serial.print(" = ");
-  Serial.println(state);
-}
-
-void onWsMessage(WebsocketsMessage message) {
-  // `data()` converts the message's std::string into a second Arduino String.
-  // Parse the message buffer in place to avoid a full-size extra heap copy.
-  const char *msg = message.c_str();
-  if (msg == nullptr) return;
-  lastWsRxMs = millis();
-
-  if (strstr(msg, "\"type\":\"auth_required\"") != nullptr) {
-    Serial.println("WS auth_required");
-
-    String auth = "{\"type\":\"auth\",\"access_token\":\"";
-    auth += cfg.haToken;
-    auth += "\"}";
-
-    if (!wsClient.available() || !wsClient.send(auth)) {
-      Serial.println("WS auth send failed: socket is closed");
-      wsNeedsReconnect = true;
-      recordWsFailure("auth send failure");
-    } else {
-      Serial.println("WS auth message sent");
-    }
-    return;
-  }
-
-  if (strstr(msg, "\"type\":\"auth_ok\"") != nullptr) {
-    Serial.println("WS AUTH OK");
-    wsAuthenticated = true;
-    haAuthInvalid = false;
-    wsConsecutiveFailures = 0;
-    wsReconnectDelayMs = wsReconnectBaseInterval;
-    wsFailureRecorded = false;
-    subscribeStateChanged();
-    uiDirty = true;
-    return;
-  }
-
-  if (strstr(msg, "\"type\":\"auth_invalid\"") != nullptr) {
-    Serial.println("WS AUTH INVALID");
-    StaticJsonDocument<256> authError;
-    if (!deserializeJson(authError, msg) && authError["message"].is<const char*>()) {
-      Serial.print("HA auth error: ");
-      Serial.println(authError["message"].as<const char*>());
-    }
-    wsAuthenticated = false;
-    wsSubscribed = false;
-    haAuthInvalid = true;
-    wsNeedsReconnect = true;
-    recordWsFailure("HA rejected authentication");
-    uiDirty = true;
-    return;
-  }
-
-  if (strstr(msg, "\"type\":\"pong\"") != nullptr) {
-    StaticJsonDocument<128> doc;
-    DeserializationError error = deserializeJson(doc, msg);
-    if (!error && (int)(doc["id"] | 0) == wsHeartbeatId) {
-      lastWsHaPongMs = millis();
-    }
-    return;
-  }
-
-  if (strstr(msg, "\"type\":\"result\"") != nullptr) {
-    DynamicJsonDocument doc(1024);
-    DeserializationError error = deserializeJson(doc, msg);
-
-    if (error) {
-      Serial.print("WS result JSON error: ");
-      Serial.println(error.c_str());
-      return;
-    }
-
-    int id = doc["id"] | 0;
-    bool success = doc["success"] | false;
-
-    if (id == wsSubscribeId) {
-      wsSubscribed = success;
-
-      if (success) {
-        Serial.println("WS SUBSCRIBE OK");
-        lastWsHaPongMs = millis();
-        wsConsecutiveFailures = 0;
-        wsReconnectDelayMs = wsReconnectBaseInterval;
-        wsFailureRecorded = false;
-      } else {
-        Serial.println("WS SUBSCRIBE FAILED");
-        recordWsFailure("state_changed subscription rejected");
-        wsNeedsReconnect = true;
-      }
-
-      uiDirty = true;
-    }
-
-    if (!success && doc["error"]["message"].is<const char*>()) {
-      Serial.print("WS result error: ");
-      Serial.println(doc["error"]["message"].as<const char*>());
-    }
-
-    return;
-  }
-
-  if (strstr(msg, "\"event_type\":\"state_changed\"") != nullptr) {
-    handleWsStateChanged(msg);
-    return;
-  }
-}
-
-void onWsEvent(WebsocketsEvent event, String eventData) {
-  if (event == WebsocketsEvent::ConnectionOpened) {
-    Serial.println("WebSocket transport opened");
-    wsConnectionStartedMs = millis();
-    lastWsRxMs = millis();
-    lastWsHaPongMs = 0;
-    lastWsPingMs = lastWsRxMs;
-    wsConnectFailed = false;
-    uiDirty = true;
-  }
-
-  if (event == WebsocketsEvent::ConnectionClosed) {
-    Serial.print("WebSocket connection closed: ");
-    Serial.println(eventData);
-    wsAuthenticated = false;
-    wsSubscribed = false;
-    wsConnectFailed = true;
-    wsNeedsReconnect = true;
-    recordWsFailure("connection closed");
-    uiDirty = true;
-  }
-
-  if (event == WebsocketsEvent::GotPing) {
-    lastWsRxMs = millis();
-    if (wsClient.available() && wsClient.pong(eventData)) {
-      Serial.println("WS control PING received; control PONG sent");
-    } else {
-      Serial.println("WS control PING received; control PONG send failed");
-      wsNeedsReconnect = true;
-      recordWsFailure("control PONG send failure");
-    }
-  }
-
-  if (event == WebsocketsEvent::GotPong) {
-    lastWsRxMs = millis();
-    Serial.println("WS Pong");
-  }
-}
-
-bool connectWebSocket() {
-  if (cfg.haUrl.isEmpty() || cfg.haToken.isEmpty()) return false;
-  if (WiFi.status() != WL_CONNECTED) return false;
-
-  lastWsReconnectAttempt = millis();
-
-  String url = buildWsUrl();
-
-  Serial.print("Connecting WebSocket: ");
-  Serial.println(url);
-
-  // TinyWebsockets has no setReconnectInterval(); reconnect scheduling is
-  // handled by the main loop. Dispose of any live/stale connection first.
-  if (wsClient.available()) {
-    Serial.println("Closing previous WebSocket before connect");
-    wsClient.close();
-  }
-
-  wsClient.onMessage(onWsMessage);
-  wsClient.onEvent(onWsEvent);
-
-  wsFailureRecorded = false;
-  bool ok = wsClient.connect(url);
-
-  if (ok) {
-    Serial.println("WS connect OK");
-    if (wsHasConnectedOnce) {
-      wsReconnectCount++;
-    } else {
-      wsHasConnectedOnce = true;
-    }
-    lastWsRxMs = millis();
-    lastWsPingMs = lastWsRxMs;
-    lastWsHaPongMs = 0;
-    wsConnectionStartedMs = lastWsRxMs;
-    wsConnectFailed = false;
-    wsNeedsReconnect = false;
-    return true;
-  }
-
-  Serial.println("WS connect failed");
-  Serial.print("WS close reason code: ");
-  Serial.println((int)wsClient.getCloseReason());
-  wsConnectFailed = true;
-  wsNeedsReconnect = true;
-  recordWsFailure("WebSocket TCP/HTTP upgrade failed");
-  return false;
+  if (showProgress) showBootMessage("HA", "Reading data");
+  readPrinterSnapshot();
 }
 
 /**********************************************************
@@ -2010,7 +1688,7 @@ int fourDigitsAt(const String &value, int index) {
 }
 
 String finishTimeText() {
-  String value = normalizePrinterState(data.finishTime);
+  String value = normalizePrinterState(data.finishTime.c_str());
 
   if (value.isEmpty() || value.equalsIgnoreCase("unknown") || value.equalsIgnoreCase("unavailable")) return "";
 
@@ -2072,7 +1750,7 @@ String filamentText() {
     return "No filament";
   }
 
-  float slot = stateToFloat(data.filament);
+  float slot = stateToFloat(data.filament.c_str());
   if (isfinite(slot) && slot >= 1 && slot <= 4 && floorf(slot) == slot) {
     return "ACE slot " + String((int)slot);
   }
@@ -2201,7 +1879,7 @@ String serviceStatusTitle() {
   if (WiFi.status() != WL_CONNECTED) return "WiFi Lost";
   if (!haConfigured()) return "Setup HA";
   if (haAuthInvalid) return "HA Auth";
-  if (!hasPrinterData() && wsConnectFailed) return "WS Reconnect";
+  if (!hasPrinterData() && haRequestFailed) return "HA Retry";
   return "";
 }
 
@@ -2211,7 +1889,7 @@ String serviceStatusDetail() {
   if (WiFi.status() != WL_CONNECTED) return "Reconnecting";
   if (!haConfigured()) return "Open config";
   if (haAuthInvalid) return "Check token";
-  if (!hasPrinterData() && wsConnectFailed) return "Retrying";
+  if (!hasPrinterData() && haRequestFailed) return "Retrying HA";
   return "";
 }
 
@@ -2533,7 +2211,7 @@ void updateUi() {
     if (otaActive) {
       arcValue = otaProgress;
       arcColor = lv_color_hex(0x00A3E0);
-    } else if (serviceTitle == "WS Reconnect") {
+    } else if (serviceTitle == "HA Retry") {
       int s = nowSec % 20;
       arcValue = s <= 10 ? s * 10 : (20 - s) * 10;
       arcColor = lv_color_hex(0x0072CE);
@@ -2763,6 +2441,9 @@ void setupDisplay() {
 void setup() {
   Serial.begin(115200);
   delay(800);
+  lastResetReason = esp_reset_reason();
+  Serial.print("Last reset reason: ");
+  Serial.println(resetReasonName(lastResetReason));
   WiFi.onEvent(handleWiFiEvent);
 
   setupDisplay();
@@ -2786,8 +2467,6 @@ void setup() {
     if (haConfigured()) {
       showBootMessage("HA", "Reading data");
       readInitialStates();
-      showBootMessage("HA", "WebSocket");
-      connectWebSocket();
     } else {
       showBootMessage("Setup HA", "Open config");
     }
@@ -2796,20 +2475,13 @@ void setup() {
   updateUi();
   serviceDisplayDuringSetup(5);
   // Ignore station connect/disconnect events collected during startup; the
-  // setup path has already completed its initial WiFi/WebSocket connection.
+  // setup path has already completed its initial Home Assistant request.
   wifiDisconnectedEvent = false;
   wifiGotIpEvent = false;
 }
 
 /**********************************************************
  * MAIN LOOP
- *
- * Důležité:
- * wsClient.poll() se volá vždy, pokud je WiFi připojená.
- * Tím se WebSocket nepřestane obsluhovat.
- *
- * WiFi e WebSocket si riprovano separatamente con intervalli limitati.
- * La riconnessione WebSocket non blocca il loop con una raffica di REST.
  **********************************************************/
 void loop() {
   uint32_t now = millis();
@@ -2824,10 +2496,8 @@ void loop() {
   if (wifiDisconnectedEvent) {
     wifiDisconnectedEvent = false;
     if (WiFi.status() != WL_CONNECTED) {
-      wsAuthenticated = false;
-      wsSubscribed = false;
-      wsConnectFailed = true;
-      wsNeedsReconnect = true;
+      haRequestFailed = true;
+      haLastError = "WiFi disconnected";
       uiDirty = true;
     }
   }
@@ -2835,17 +2505,14 @@ void loop() {
   if (wifiGotIpEvent) {
     wifiGotIpEvent = false;
     lastWifiReconnectAttempt = 0;
-    lastWsReconnectAttempt = 0;
-    wsNeedsReconnect = true;
+    lastHaPollMs = 0;
     uiDirty = true;
   }
 
   if (WiFi.status() != WL_CONNECTED) {
     if (!portalMode && !cfg.wifiSsid.isEmpty()) {
-      wsAuthenticated = false;
-      wsSubscribed = false;
-      wsConnectFailed = true;
-      wsNeedsReconnect = true;
+      haRequestFailed = true;
+      haLastError = "WiFi disconnected";
 
       if (millis() - lastWifiReconnectAttempt >= wifiReconnectInterval) {
         lastWifiReconnectAttempt = millis();
@@ -2860,95 +2527,22 @@ void loop() {
       ArduinoOTA.handle();
     }
 
-    // Keep TinyWebsockets polling on every fast loop pass. In particular,
-    // GotPing is only dispatched by poll(), where onWsEvent sends the PONG.
-    wsClient.poll();
-
     if (otaActive) {
       if (uiDirty || millis() - lastUiUpdate > uiUpdateInterval) {
         uiDirty = false;
         lastUiUpdate = millis();
         updateUi();
       }
-
       lv_timer_handler();
       delay(5);
       return;
     }
 
-    if (wsClient.available() && !wsSubscribed && wsConnectionStartedMs > 0 &&
-        millis() - wsConnectionStartedMs >= wsAuthTimeout) {
-      Serial.println("WS auth/subscription handshake timeout; closing socket");
-      wsNeedsReconnect = true;
-      wsConnectFailed = true;
-      recordWsFailure("HA auth/subscription timeout");
-      wsClient.close();
-      uiDirty = true;
-    }
-
-    if (wsAuthenticated && wsSubscribed && lastWsHaPongMs > 0 &&
-        millis() - lastWsHaPongMs >= wsRxTimeout) {
-      Serial.println("HA WS pong watchdog expired; closing stale connection");
-      wsRefreshPending = true;
-      wsAuthenticated = false;
-      wsSubscribed = false;
-      wsNeedsReconnect = true;
-      wsConnectFailed = true;
-      recordWsFailure("HA application PONG timeout");
-      wsClient.close();
-      uiDirty = true;
-    }
-
-    if (wsAuthenticated && wsSubscribed &&
-        millis() - lastWsPingMs >= wsPingInterval) {
-      lastWsPingMs = millis();
-      wsHeartbeatId = wsNextId++;
-      String ping = "{\"id\":";
-      ping += String(wsHeartbeatId);
-      ping += ",\"type\":\"ping\"}";
-      if (!wsClient.available() || !wsClient.send(ping)) {
-        Serial.println("HA WS heartbeat send failed");
-        wsNeedsReconnect = true;
-        recordWsFailure("HA heartbeat send failure");
-      }
-    }
-
-    if ((wsNeedsReconnect || !wsClient.available()) &&
-        millis() - lastWsReconnectAttempt >= wsReconnectDelayMs) {
-      lastWsReconnectAttempt = millis();
-
-      wsAuthenticated = false;
-      wsSubscribed = false;
-      connectWebSocket();
-
-      uiDirty = true;
-    }
-
-    if (wsRefreshPending && wsAuthenticated && wsSubscribed) {
-      wsRefreshPending = false;
-      Serial.println("Scheduling HA state refresh after WS watchdog reconnect");
-      scheduleRuntimeStateRefresh();
-    }
-
-    if (!wsAuthenticated && !wsClient.available() &&
-        !cfg.haUrl.isEmpty() && !cfg.haToken.isEmpty() &&
-        !runtimeStateRefreshActive &&
-        millis() - lastWsRestFallbackMs >= wsRestFallbackInterval) {
-      lastWsRestFallbackMs = millis();
-      Serial.println("WS unauthenticated; scheduling periodic REST fallback refresh");
-      scheduleRuntimeStateRefresh();
-    }
-
-    if (runtimeStateRefreshActive &&
-        millis() - lastRuntimeRestRequestMs >= runtimeRestRequestInterval) {
-      if (runtimeStateRefreshIndex >= 10) {
-        runtimeStateRefreshActive = false;
-        Serial.println("Runtime HA REST refresh complete");
-      } else {
-        String entityId = configuredEntityAt(runtimeStateRefreshIndex++);
-        lastRuntimeRestRequestMs = millis();
-        readOneInitialState(entityId);
-      }
+    unsigned long nowMs = millis();
+    unsigned long pollInterval = haRequestFailed ? haReconnectDelayMs : haPollInterval;
+    if (haConfigured() && (lastHaPollMs == 0 || nowMs - lastHaPollMs >= pollInterval)) {
+      lastHaPollMs = nowMs;
+      readPrinterSnapshot();
     }
   }
 

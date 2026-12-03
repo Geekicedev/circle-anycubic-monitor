@@ -2,7 +2,7 @@
 
 ![Circle Anycubic Monitor printing render](docs/images/hero-render.jpg)
 
-Circle Anycubic Monitor is a small ESP32-C3 companion display for Anycubic printers exposed through Home Assistant entities. It uses a round GC9A01 TFT display, connects to Home Assistant over REST and WebSocket, and shows printer state, progress, finish time, temperatures, layers, and filament information.
+Circle Anycubic Monitor is a small ESP32-C3 companion display for Anycubic printers exposed through Home Assistant entities. It uses a round GC9A01 TFT display, connects to Home Assistant through a compact authenticated HTTP JSON endpoint, and shows printer state, progress, finish time, temperatures, layers, and filament information.
 
 The device includes a local web configuration portal, WiFi scanning, Home Assistant entity search, timezone selection, OTA support, and a factory reset option.
 
@@ -55,7 +55,6 @@ Install these libraries in Arduino IDE:
 - HTTPClient
 - ArduinoOTA
 - ArduinoJson
-- ArduinoWebsockets
 - SPI
 - Adafruit GFX Library
 - Adafruit GC9A01A
@@ -78,7 +77,9 @@ You also need the ESP32 board support package installed in Arduino IDE.
 
 ## Home Assistant
 
-The firmware expects printer data to be available as Home Assistant entities. The exact entity names depend on your Anycubic integration and language settings.
+Install the dedicated [Anycubic Monitor Home Assistant integration](https://github.com/Geekicedev/ha-anycubic-monitor) through HACS or by copying its `custom_components/anycubic_monitor/` folder into your Home Assistant configuration. Add **Anycubic Monitor** from Settings → Devices & services and select your printer entities in the setup flow.
+
+The integration exposes the authenticated compact JSON snapshot at `/api/anycubic_monitor/v1/status`. Configure the ESP32 with your Home Assistant base URL and a long-lived access token; the firmware polls this endpoint without opening a Home Assistant WebSocket. The exact entity names depend on your Anycubic printer integration and language settings.
 
 Common entity types include:
 
